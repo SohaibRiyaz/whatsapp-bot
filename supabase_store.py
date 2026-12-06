@@ -241,23 +241,35 @@ def create_booking_request(clinic_id, conversation_id, patient_wa_number, patien
 
 
 # ---------------------------------------------------------------------------
-# Voice notes -> private storage bucket, saved as <clinic_id>/<file>
+# Patient media (voice notes, photos) -> private storage bucket, saved as <clinic_id>/<file>
+# (the bucket is called 'voice-notes' but holds photos too; staff only see their own clinic's files)
 # ---------------------------------------------------------------------------
-def upload_voice_note(clinic_id, wa_message_id, audio_bytes, mime_type="audio/ogg"):
-    """Upload the audio so staff can play it in the dashboard. Returns the storage path or None."""
-    if not enabled() or not clinic_id or not audio_bytes:
+MEDIA_EXT = {
+    "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/aac": "m4a", "audio/amr": "amr",
+    "audio/wav": "wav", "audio/webm": "webm", "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp",
+    "image/heic": "heic",
+}
+
+
+def upload_media(clinic_id, wa_message_id, data, mime_type):
+    """Upload a patient's voice note or photo so staff can open it in the dashboard.
+    Returns the storage path or None."""
+    if not enabled() or not clinic_id or not data:
         return None
-    ext = {"audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/aac": "m4a",
-           "audio/amr": "amr", "audio/wav": "wav", "audio/webm": "webm"}.get(mime_type, "ogg")
+    ext = MEDIA_EXT.get(mime_type, "bin")
     safe_id = "".join(ch for ch in (wa_message_id or str(int(time.time() * 1000))) if ch.isalnum() or ch in "-_")
     path = f"{clinic_id}/{safe_id}.{ext}"
     try:
-        r = requests.post(f"{STORAGE}/object/{VOICE_BUCKET}/{path}", timeout=30, data=audio_bytes,
+        r = requests.post(f"{STORAGE}/object/{VOICE_BUCKET}/{path}", timeout=30, data=data,
                           headers={"apikey": SUPABASE_KEY, "Content-Type": mime_type, "x-upsert": "true"})
         if r.status_code >= 400:
-            print(f"[supabase] voice upload -> {r.status_code}: {r.text[:300]}")
+            print(f"[supabase] media upload -> {r.status_code}: {r.text[:300]}")
             return None
         return path
     except Exception as e:
-        print(f"[supabase] upload_voice_note error: {e}")
+        print(f"[supabase] upload_media error: {e}")
         return None
+
+
+def upload_voice_note(clinic_id, wa_message_id, audio_bytes, mime_type="audio/ogg"):
+    return upload_media(clinic_id, wa_message_id, audio_bytes, mime_type)
