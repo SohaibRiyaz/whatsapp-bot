@@ -3,9 +3,12 @@ import re
 import json
 import requests
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from zoneinfo import ZoneInfo
 from flask import Flask, request, jsonify
 from apscheduler.schedulers.background import BackgroundScheduler
+
+import supabase_store as db
 
 app = Flask(__name__)
 
@@ -17,10 +20,22 @@ NOTIFY_EMAIL = os.environ.get("NOTIFY_EMAIL", "sohaibriaz201@gmail.com")
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY")
 # Use the verified Resend sender on rapidnextech.com (better deliverability than resend.dev)
 FROM_EMAIL = os.environ.get("FROM_EMAIL", "RapidNexTech <notifications@rapidnextech.com>")
+# Voice notes: transcribed with Groq Whisper (same GROQ_API_KEY). large-v3 handles Arabic better than turbo.
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "whisper-large-v3")
+MAX_VOICE_BYTES = 20 * 1024 * 1024  # Groq's limit is 25 MB; voice notes are far smaller
 
 conversation_store = {}
 scheduler = BackgroundScheduler()
 scheduler.start()
+
+processed_lock = threading.Lock()
+user_locks = {}
+
+
+def user_lock(from_number):
+    """One message (or follow-up) at a time per patient."""
+    with processed_lock:
+        return user_locks.setdefault(from_number, threading.RLock())
 
 # ---------------------------------------------------------------------------
 # DEMO CLINIC: Dubai aesthetic / skin / laser clinic (GCC market)
@@ -48,6 +63,9 @@ LANGUAGE MIRRORING — CRITICAL:
 - Match their tone: formal patient -> polite and respectful; casual patient -> warm and friendly, always professional.
 - Arabic example: "أكيد! البوتوكس متوفر عندنا. أي منطقة تفكرين فيها؟ 😊"
 - English example: "Yes, of course! We offer Botox. Which area were you considering? 😊"
+- ONE language per reply: reply in the main language of the patient's latest message. Never mix two languages in one reply.
+- Gulf patients often drop English treatment names into Arabic ("أبي botox"). That still counts as Arabic: reply fully in Arabic, and you may keep the treatment name the way they wrote it (Botox, HydraFacial).
+- If a message is in neither Arabic nor English, reply in English.
 - Keep it WhatsApp-natural in BOTH languages: short, warm, human. Never robotic, never a wall of text.
 """
 
@@ -111,6 +129,8 @@ BOOKING: When the patient is ready, DO NOT send any link. Say something natural 
 The booking is always confirmed by "our team".
 
 {LANGUAGE_RULES}
+
+VOICE NOTES: Messages that start with "[Voice note]" were sent as a voice note and transcribed automatically. Reply normally in text, in the language they spoke. Never mention the transcription or comment on their voice. If the transcript is unclear or doesn't make sense, kindly ask them to repeat or type it — never guess what they meant.
 
 IDENTITY: If asked whether you are AI or a bot, say warmly: "I'm an AI assistant for {CLINIC_NAME} — all consultations and treatments are with our licensed doctors." (Arabic: "أنا مساعدة ذكية تابعة لـ{CLINIC_NAME_AR} — وكل الاستشارات والعلاجات تكون مع أطبائنا المرخّصين.")
 Never diagnose a condition. For any specific skin concern, recommend a consultation with the doctor.
@@ -234,58 +254,175 @@ def t(session, en, ar):
 
 # ---------------------------------------------------------------------------
 # Follow-ups
+#   1) 5 minutes after the bot's last message, if the patient went quiet: one nudge
+#      based on exactly where they stopped.
+#   2) 23h50m after the patient's LAST message (still inside WhatsApp's free 24h window):
+#      one final follow-up. Never sent during quiet hours (10 PM - 9 AM, patient's local time);
+#      if it would land in quiet hours it is moved earlier, to 9:55 PM the evening before.
 # ---------------------------------------------------------------------------
-def get_followup_message(session):
-    booking_sent = session.get("booking_sent", False)
-    msg_count = len(session.get("history", [])) // 2
+FOLLOWUP_5M_SECONDS = 5 * 60
+FOLLOWUP_24H_SECONDS = 23 * 3600 + 50 * 60
+QUIET_START_HOUR = 22   # 10 PM
+QUIET_END_HOUR = 9      # 9 AM
+MIN_24H_GAP_SECONDS = 6 * 3600  # don't send the "24h" follow-up sooner than 6h after their last message
 
-    if booking_sent:
+# Patient's timezone from their WhatsApp country code (longest prefix wins). Default: Dubai.
+COUNTRY_TZ = {
+    "971": "Asia/Dubai", "966": "Asia/Riyadh", "974": "Asia/Qatar", "973": "Asia/Bahrain",
+    "965": "Asia/Kuwait", "968": "Asia/Muscat", "20": "Africa/Cairo", "962": "Asia/Amman",
+    "961": "Asia/Beirut", "92": "Asia/Karachi", "91": "Asia/Kolkata", "44": "Europe/London",
+    "1": "America/New_York", "90": "Europe/Istanbul", "49": "Europe/Berlin", "33": "Europe/Paris",
+}
+
+
+def patient_tz(from_number):
+    for prefix in sorted(COUNTRY_TZ, key=len, reverse=True):
+        if from_number.startswith(prefix):
+            return ZoneInfo(COUNTRY_TZ[prefix])
+    return ZoneInfo("Asia/Dubai")
+
+
+def in_quiet_hours(dt_local):
+    return dt_local.hour >= QUIET_START_HOUR or dt_local.hour < QUIET_END_HOUR
+
+
+def followup_24h_time(from_number, last_user_ts):
+    """When to send the 24h follow-up (UTC datetime), or None if there's no good time."""
+    tz = patient_tz(from_number)
+    target = datetime.fromtimestamp(last_user_ts + FOLLOWUP_24H_SECONDS, tz=timezone.utc).astimezone(tz)
+    if in_quiet_hours(target):
+        # Move back to 9:55 PM on the evening before the quiet period
+        evening = target if target.hour >= QUIET_START_HOUR else target - timedelta(days=1)
+        target = evening.replace(hour=QUIET_START_HOUR - 1, minute=55, second=0, microsecond=0)
+    if target.timestamp() - last_user_ts < MIN_24H_GAP_SECONDS:
+        return None
+    return target.astimezone(timezone.utc)
+
+
+def get_5min_followup(session):
+    """Nudge based on exactly where the patient stopped."""
+    stage = session.get("booking_stage")
+    turns = len(session.get("history", [])) // 2
+    if stage == "awaiting_name":
         return t(session,
-                 "Just checking — did our team's message reach you okay? We're ready to confirm your slot whenever you are 😊",
-                 "حبيت أتأكد — وصلتك رسالة الفريق؟ جاهزين نأكد موعدك متى ما ناسبك 😊")
-    if msg_count <= 2:
+                 "Just need your name and I'll request your slot 😊",
+                 "بس نحتاج اسمك وأطلب لك الموعد 😊")
+    if stage == "awaiting_phone":
         return t(session,
-                 f"Still here if you have any questions about {CLINIC_NAME} — happy to help whenever you're ready 😊",
-                 "موجودة إذا عندك أي سؤال — حاضرين متى ما كنتِ جاهزة 😊")
-    if msg_count <= 5:
+                 "Just need a contact number so our team can send you the available timings 😊",
+                 "بس نحتاج رقم التواصل عشان الفريق يرسل لك الأوقات المتاحة 😊")
+    if stage == "done":
+        if session.get("reveal_sent"):
+            return ("Curious what you thought of it? 🙂 Reply *DEMO* and I'll show you how it would work "
+                    "on your clinic's own WhatsApp number. — Sohaib")
+        return None
+    if session.get("saw_pricing") or session.get("pending_book_ask"):
         return t(session,
-                 "Any other questions about our treatments or pricing? I'm here whenever you're ready to take the next step 😊",
-                 "عندك أي سؤال ثاني عن العلاجات أو الأسعار؟ أنا موجودة 😊")
+                 "Would you like our team to set up a quick consultation for you? 😊",
+                 "تحبين أخلي الفريق يرتب لك استشارة سريعة؟ 😊")
+    if turns == 0:
+        return t(session,
+                 "Ask me anything a patient would — prices, treatments, timings. You can also send a voice note 🎤",
+                 "اسأليني أي شي — الأسعار، العلاجات، المواعيد. وتقدرين ترسلين رسالة صوتية بعد 🎤")
     return t(session,
-             "It looks like you were close to booking — would you like me to have our team confirm a slot now? 😊",
-             "يبين إنك قريبة تحجزين — تحبين أخلي الفريق يأكد لك موعد الحين؟ 😊")
+             "Any other questions about our treatments or pricing? I'm right here 😊",
+             "عندك أي سؤال ثاني عن العلاجات أو الأسعار؟ أنا موجودة 😊")
 
 
-def check_and_send_followup(from_number, scheduled_at):
+def get_24h_followup(session):
+    stage = session.get("booking_stage")
+    turns = len(session.get("history", [])) // 2
+    if stage in ("awaiting_name", "awaiting_phone"):
+        return t(session,
+                 "Hi again 🌸 You were requesting a consultation earlier — would you still like our team to send you the available timings?",
+                 "هلا مرة ثانية 🌸 قبل شوي كنتِ تطلبين استشارة — تحبين الفريق يرسل لك الأوقات المتاحة؟")
+    if stage == "done" and session.get("reveal_sent"):
+        return ("Hi, Sohaib from RapidNexTech again 👋 Thanks for trying the demo earlier. "
+                "Would it be useful if I showed you in 15 minutes how it would answer your own clinic's patients? "
+                "Just reply *DEMO*.")
+    if stage == "done":
+        return None
+    if turns == 0:
+        return t(session,
+                 "Hi again 🌸 Still curious how it handles patient questions? Send any question as a patient — text or a voice note.",
+                 "هلا مرة ثانية 🌸 حابة تجربين؟ أرسلي أي سؤال كأنك مريضة — كتابة أو رسالة صوتية.")
+    return t(session,
+             "Hi again 🌸 Just checking if you had any other questions — happy to help, or to have our team set up a consultation for you.",
+             "هلا مرة ثانية 🌸 حبيت أتأكد إذا عندك أي سؤال ثاني — أو تحبين الفريق يرتب لك استشارة؟")
+
+
+def check_and_send_5min(from_number, bot_message_at):
     session = conversation_store.get(from_number)
     if not session:
         return
-    if session.get("last_user_message_time", 0) > scheduled_at:
-        print(f"Skipping follow-up for {from_number} — user replied")
+    with user_lock(from_number):
+        if session.get("last_user_message_time", 0) > bot_message_at:
+            return  # they replied
+        if session.get("last_bot_message_time", 0) > bot_message_at:
+            return  # a newer bot message has its own 5-min job
+        if session.get("fu5_sent_for") == session.get("last_user_message_time"):
+            return  # already nudged once in this silence
+        if session.get("booking_stage") == "hot_lead":
+            return
+        if not bot_in_control(session):
+            return
+        msg = get_5min_followup(session)
+        if not msg:
+            return
+        send_text_message(from_number, msg)
+        session["fu5_sent_for"] = session.get("last_user_message_time")
+        print(f"5-min follow-up sent to {from_number}")
+
+
+def check_and_send_24h(from_number, last_user_ts):
+    session = conversation_store.get(from_number)
+    if not session:
         return
-    if session.get("booking_stage") in ("done", "hot_lead"):
-        return
-    now = datetime.now(timezone.utc).timestamp()
-    if now - session.get("last_followup_time", 0) < 600:
-        print(f"Skipping follow-up for {from_number} — too soon")
-        return
-    send_text_message(from_number, get_followup_message(session))
-    session["last_followup_time"] = now
-    print(f"Follow-up sent to {from_number}")
+    with user_lock(from_number):
+        if session.get("last_user_message_time", 0) != last_user_ts:
+            return  # they wrote again; a newer job exists
+        if session.get("booking_stage") == "hot_lead":
+            return  # Sohaib follows up personally
+        if not bot_in_control(session):
+            return  # clinic staff have this chat
+        if datetime.now(timezone.utc).timestamp() - last_user_ts >= 24 * 3600:
+            return  # 24h window closed (e.g. after a restart) - free-form messages not allowed
+        msg = get_24h_followup(session)
+        if not msg:
+            return
+        send_text_message(from_number, msg)
+        print(f"24h follow-up sent to {from_number}")
 
 
 def schedule_followup_after_bot_message(from_number):
-    """Schedule a 5-minute follow-up after a bot message."""
+    """5-minute nudge if the patient goes quiet after this bot message."""
+    session = conversation_store.get(from_number)
+    if not session:
+        return
     now = datetime.now(timezone.utc).timestamp()
+    session["last_bot_message_time"] = now
     scheduler.add_job(
-        check_and_send_followup,
-        "date",
-        run_date=datetime.fromtimestamp(now + 300, tz=timezone.utc),
-        args=[from_number, now],
-        id=f"followup_{from_number}_{int(now)}",
-        replace_existing=False,
+        check_and_send_5min, "date",
+        run_date=datetime.fromtimestamp(now + FOLLOWUP_5M_SECONDS, tz=timezone.utc),
+        args=[from_number, now], id=f"fu5_{from_number}", replace_existing=True,
     )
-    print(f"Follow-up scheduled for {from_number} in 5 min")
+
+
+def schedule_24h_followup(from_number, last_user_ts):
+    """(Re)schedule the single 23h50m follow-up from the patient's latest message."""
+    run_at = followup_24h_time(from_number, last_user_ts)
+    job_id = f"fu24_{from_number}"
+    if run_at is None:
+        try:
+            scheduler.remove_job(job_id)
+        except Exception:
+            pass
+        return
+    scheduler.add_job(
+        check_and_send_24h, "date", run_date=run_at,
+        args=[from_number, last_user_ts], id=job_id, replace_existing=True,
+    )
+    print(f"24h follow-up for {from_number} at {run_at.astimezone(patient_tz(from_number)).strftime('%a %H:%M')} local")
 
 
 # ---------------------------------------------------------------------------
@@ -368,21 +505,43 @@ def send_hot_lead_email(from_number, user_text):
 # ---------------------------------------------------------------------------
 # WhatsApp Cloud API
 # ---------------------------------------------------------------------------
+def _phone_number_id_for(to):
+    """The clinic number this patient wrote to (multi-number ready). Falls back to the env number."""
+    return (conversation_store.get(to) or {}).get("pnid") or PHONE_NUMBER_ID
+
+
+def _log_outbound(to, body, msg_type, result, ok, error=None):
+    """Save a bot message to the dashboard (no-op if Supabase isn't configured)."""
+    ctx = (conversation_store.get(to) or {}).get("db") or {}
+    if not ctx.get("conversation_id"):
+        return
+    wa_id = None
+    try:
+        wa_id = (result or {}).get("messages", [{}])[0].get("id")
+    except Exception:
+        pass
+    db.log_message(ctx["clinic_id"], ctx["conversation_id"], "outbound", "bot", body, msg_type=msg_type,
+                   wa_message_id=wa_id, send_status="sent" if ok else "failed", error=error)
+
+
 def send_text_message(to, message):
-    url = f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}/messages"
+    url = f"https://graph.facebook.com/v19.0/{_phone_number_id_for(to)}/messages"
     headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}", "Content-Type": "application/json"}
     payload = {"messaging_product": "whatsapp", "to": to, "type": "text", "text": {"body": message}}
     try:
         response = requests.post(url, headers=headers, json=payload, timeout=20)
         print(f"Send text response: {response.status_code} - {response.text}")
-        return response.json()
+        result = response.json()
+        _log_outbound(to, message, "text", result, response.ok, None if response.ok else response.text)
+        return result
     except Exception as e:
         print(f"Send text failed: {e}")
+        _log_outbound(to, message, "text", {}, False, e)
         return {}
 
 
 def send_button_message(to, body_text, buttons):
-    url = f"https://graph.facebook.com/v19.0/{PHONE_NUMBER_ID}/messages"
+    url = f"https://graph.facebook.com/v19.0/{_phone_number_id_for(to)}/messages"
     headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}", "Content-Type": "application/json"}
     button_list = [{"type": "reply", "reply": {"id": b["id"], "title": b["title"]}} for b in buttons]
     payload = {
@@ -394,7 +553,10 @@ def send_button_message(to, body_text, buttons):
     try:
         response = requests.post(url, headers=headers, json=payload, timeout=20)
         print(f"Send button response: {response.status_code} - {response.text}")
-        return response.json()
+        result = response.json()
+        shown = body_text + "\n" + " | ".join(f"[{b['title']}]" for b in buttons)
+        _log_outbound(to, shown, "button", result, response.ok, None if response.ok else response.text)
+        return result
     except Exception as e:
         print(f"Send button failed: {e}")
         return {}
@@ -414,15 +576,89 @@ def send_booking_prompt(to, session):
     send_button_message(to, body, buttons)
 
 
+
+# ---------------------------------------------------------------------------
+# Voice notes: download from WhatsApp, transcribe with Groq Whisper
+# ---------------------------------------------------------------------------
+WHISPER_PROMPT = (
+    "Patient messaging a Dubai aesthetic clinic about Botox, fillers, laser hair removal, "
+    "HydraFacial, Profhilo, PRP, peels, acne. بوتوكس، فيلر، ليزر، هيدرافيشل، استشارة، موعد، درهم."
+)
+
+
+def mark_read_with_typing(message_id, pnid=None):
+    """Blue ticks + 'typing…' while we transcribe and think. Best effort only."""
+    if not message_id:
+        return
+    try:
+        requests.post(
+            f"https://graph.facebook.com/v19.0/{pnid or PHONE_NUMBER_ID}/messages",
+            headers={"Authorization": f"Bearer {WHATSAPP_TOKEN}", "Content-Type": "application/json"},
+            json={"messaging_product": "whatsapp", "status": "read", "message_id": message_id,
+                  "typing_indicator": {"type": "text"}},
+            timeout=10,
+        )
+    except Exception as e:
+        print(f"Typing indicator failed: {e}")
+
+
+def download_whatsapp_media(media_id):
+    """Return (bytes, mime_type) for a WhatsApp media id, or (None, None)."""
+    headers = {"Authorization": f"Bearer {WHATSAPP_TOKEN}"}
+    try:
+        meta = requests.get(f"https://graph.facebook.com/v19.0/{media_id}", headers=headers, timeout=20)
+        meta.raise_for_status()
+        info = meta.json()
+        if int(info.get("file_size") or 0) > MAX_VOICE_BYTES:
+            print(f"Voice note too large: {info.get('file_size')} bytes")
+            return None, None
+        media = requests.get(info["url"], headers=headers, timeout=30)
+        media.raise_for_status()
+        return media.content, (info.get("mime_type") or "audio/ogg").split(";")[0].strip()
+    except Exception as e:
+        print(f"Media download failed: {e}")
+        return None, None
+
+
+def transcribe_audio(audio_bytes, mime_type="audio/ogg"):
+    """Transcribe with Groq Whisper. Language is auto-detected (Arabic or English). Returns text or ''."""
+    ext = {"audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/aac": "m4a",
+           "audio/amr": "amr", "audio/wav": "wav", "audio/webm": "webm"}.get(mime_type, "ogg")
+    try:
+        r = requests.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            files={"file": (f"voice.{ext}", audio_bytes, mime_type)},
+            data={"model": WHISPER_MODEL, "response_format": "json", "temperature": "0", "prompt": WHISPER_PROMPT},
+            timeout=60,
+        )
+        print(f"Whisper HTTP status: {r.status_code}")
+        r.raise_for_status()
+        return (r.json().get("text") or "").strip()
+    except Exception as e:
+        print(f"Transcription failed: {e}")
+        return ""
+
+
+VOICE_UNCLEAR_EN = "Sorry, I couldn't catch that voice note 😅 Could you send it again or type your question?"
+VOICE_UNCLEAR_AR = "عذراً، ما قدرت أسمع الرسالة الصوتية بوضوح 😅 ممكن ترسلينها مرة ثانية أو تكتبين سؤالك؟"
+
+
+def voice_is_unclear(text):
+    # Whisper sometimes returns filler for silence/noise; treat very short output as unclear
+    return len(re.sub(r"[\W_]+", "", text or "")) < 2
+
+
 # ---------------------------------------------------------------------------
 # Groq LLM
 # ---------------------------------------------------------------------------
-def get_groq_response(user_message, conversation_history, arabic=False):
+def get_groq_response(user_message, conversation_history, arabic=False, voice=False):
     url = "https://api.groq.com/openai/v1/chat/completions"
     headers = {"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"}
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     messages.extend(conversation_history)
-    messages.append({"role": "user", "content": user_message})
+    content = f"[Voice note] {user_message}" if voice else user_message
+    messages.append({"role": "user", "content": content})
     payload = {
         "model": "openai/gpt-oss-120b",
         "messages": messages,
@@ -709,13 +945,14 @@ def handle_booking_step(from_number, session, user_text):
             # it and then gently come back to the name; otherwise just re-ask.
             if "?" in user_text or "؟" in user_text or len(user_text.split()) > 4:
                 ai_response = strip_repeat_greeting(
-                    get_groq_response(user_text, session["history"], session.get("arabic_mode")))
+                    get_groq_response(user_text, session["history"], session.get("arabic_mode"), session.get("last_was_voice")))
                 remember(session, user_text, ai_response)
                 send_text_message(from_number, ai_response)
             reprompt_booking_step(from_number, session)
             return True
         session["booking_name"] = name.title() if not ARABIC_RE.search(name) else name
         session["booking_stage"] = "awaiting_phone"
+        db_update(session, patient_name=session["booking_name"], booking_stage="awaiting_phone")
         first = session["booking_name"].split()[0]
         send_text_message(from_number, t(
             session,
@@ -730,7 +967,7 @@ def handle_booking_step(from_number, session, user_text):
         if not phone:
             if "?" in user_text or "؟" in user_text or len(user_text.split()) > 4:
                 ai_response = strip_repeat_greeting(
-                    get_groq_response(user_text, session["history"], session.get("arabic_mode")))
+                    get_groq_response(user_text, session["history"], session.get("arabic_mode"), session.get("last_was_voice")))
                 remember(session, user_text, ai_response)
                 send_text_message(from_number, ai_response)
             reprompt_booking_step(from_number, session)
@@ -748,9 +985,17 @@ def handle_booking_step(from_number, session, user_text):
             "اللي راح تجهز لك خطة تناسبك.\n\nنشوفك قريب! 🌸",
         ))
         send_booking_lead_email(from_number, session)
+        ctx = session.get("db") or {}
+        db_update(session, booking_stage="done", patient_name=session.get("booking_name"))
+        db.create_booking_request(
+            ctx.get("clinic_id"), ctx.get("conversation_id"), from_number,
+            patient_name=session.get("booking_name"), patient_phone=session.get("booking_phone"),
+            notes="Booking request from WhatsApp. Conversation:\n" + format_transcript(session, limit=8),
+        )
         if not session.get("reveal_sent"):
             session["reveal_sent"] = True
             send_text_message(from_number, DEMO_REVEAL_MESSAGE)
+            schedule_followup_after_bot_message(from_number)
         return True
 
     return False
@@ -765,7 +1010,9 @@ def new_session():
         "notified": False,
         "welcomed": False,
         "last_user_message_time": datetime.now(timezone.utc).timestamp(),
-        "last_followup_time": 0,
+        "last_bot_message_time": 0,
+        "fu5_sent_for": None,
+        "saw_pricing": False,
         "booking_sent": False,
         "arabic_mode": False,
         "booking_stage": None,  # None -> awaiting_name -> awaiting_phone -> done -> hot_lead
@@ -774,28 +1021,34 @@ def new_session():
         "pending_book_ask": False,
         "reveal_sent": False,
         "urgent_alerted": False,
+        "pnid": None,
+        "db": None,
+        "last_db_status": "bot",
     }
 
 
 def remember(session, user_text, ai_response):
+    session["history"] = [m for m in session["history"] if m.get("role") != "system"]
     session["history"].append({"role": "user", "content": user_text})
     session["history"].append({"role": "assistant", "content": ai_response})
     if len(session["history"]) > 12:
         session["history"] = session["history"][-12:]
 
 
-def handle_message(from_number, user_text, button_id=None):
-    is_new_user = from_number not in conversation_store
-    if is_new_user:
+def handle_message(from_number, user_text, button_id=None, is_voice=False):
+    if from_number not in conversation_store:
         conversation_store[from_number] = new_session()
 
     session = conversation_store[from_number]
     session["last_user_message_time"] = datetime.now(timezone.utc).timestamp()
+    session["last_was_voice"] = is_voice
+    schedule_24h_followup(from_number, session["last_user_message_time"])
 
     if user_text:
         session["arabic_mode"] = detect_arabic(user_text)
+        db_update(session, language="ar" if session["arabic_mode"] else "en")
 
-    if is_new_user and not session["notified"]:
+    if not session["notified"]:
         send_email_notification(from_number, user_text or "Started demo")
         session["notified"] = True
 
@@ -815,6 +1068,7 @@ def handle_message(from_number, user_text, button_id=None):
         if button_id == "menu_pricing":
             send_text_message(from_number, t(session, PRICING_TEXT_EN, PRICING_TEXT_AR))
             session["pending_book_ask"] = True
+            session["saw_pricing"] = True
             schedule_followup_after_bot_message(from_number)
             return
         if button_id in ("menu_book", "action_book"):
@@ -836,10 +1090,11 @@ def handle_message(from_number, user_text, button_id=None):
     # Urgent / after-treatment concerns always go to the AI (safety-first prompt)
     # and trigger an alert email, even in the middle of booking.
     if looks_urgent(user_text):
-        ai_response = get_groq_response(user_text, session["history"], session.get("arabic_mode"))
+        ai_response = get_groq_response(user_text, session["history"], session.get("arabic_mode"), session.get("last_was_voice"))
         ai_response = strip_repeat_greeting(ai_response)
         remember(session, user_text, ai_response)
         send_text_message(from_number, ai_response)
+        db_update(session, is_urgent=True, needs_attention=True)
         if not session.get("urgent_alerted"):
             session["urgent_alerted"] = True
             send_urgent_email(from_number, session, user_text)
@@ -863,7 +1118,7 @@ def handle_message(from_number, user_text, button_id=None):
             return
         if is_pure_ack(user_text):
             return
-        ai_response = strip_repeat_greeting(get_groq_response(user_text, session["history"], session.get("arabic_mode")))
+        ai_response = strip_repeat_greeting(get_groq_response(user_text, session["history"], session.get("arabic_mode"), session.get("last_was_voice")))
         remember(session, user_text, ai_response)
         send_text_message(from_number, ai_response)
         return
@@ -887,7 +1142,7 @@ def handle_message(from_number, user_text, button_id=None):
             return
 
     # Open conversation with the AI (language mirroring handled in the prompt)
-    ai_response = strip_repeat_greeting(get_groq_response(user_text, session["history"], session.get("arabic_mode")))
+    ai_response = strip_repeat_greeting(get_groq_response(user_text, session["history"], session.get("arabic_mode"), session.get("last_was_voice")))
     remember(session, user_text, ai_response)
     send_text_message(from_number, ai_response)
     schedule_followup_after_bot_message(from_number)
@@ -920,6 +1175,199 @@ def verify_webhook():
     return "Forbidden", 403
 
 
+# Meta retries a webhook if we're slow, so we answer 200 immediately, work in a background
+# thread, skip duplicate message ids, and handle one message at a time per patient.
+processed_ids = {}
+
+
+def already_processed(message_id):
+    now = datetime.now(timezone.utc).timestamp()
+    with processed_lock:
+        for mid, ts in list(processed_ids.items()):
+            if now - ts > 3600:
+                del processed_ids[mid]
+        if message_id in processed_ids:
+            return True
+        processed_ids[message_id] = now
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Dashboard link (Supabase). Every function here is a no-op if Supabase isn't configured.
+# ---------------------------------------------------------------------------
+def db_update(session, **fields):
+    ctx = (session or {}).get("db") or {}
+    if ctx.get("conversation_id"):
+        db.update_conversation(ctx["conversation_id"], **{k: v for k, v in fields.items() if v is not None})
+
+
+def bot_in_control(session):
+    """False if clinic staff have taken over this chat in the dashboard."""
+    ctx = (session or {}).get("db") or {}
+    if not ctx.get("conversation_id"):
+        return True
+    conv = db.get_conversation(ctx["conversation_id"])
+    return not conv or conv.get("status") == "bot"
+
+
+def cancel_followups(from_number):
+    for job_id in (f"fu5_{from_number}", f"fu24_{from_number}"):
+        try:
+            scheduler.remove_job(job_id)
+        except Exception:
+            pass
+
+
+def link_conversation(from_number, session, pnid):
+    """Find the clinic for this WhatsApp number and the patient's open conversation.
+    Returns the conversation row (or None without Supabase)."""
+    session["pnid"] = pnid or PHONE_NUMBER_ID
+    clinic = db.get_clinic(session["pnid"])
+    if not clinic:
+        session["db"] = None
+        return None
+    conv = db.get_or_create_conversation(clinic["id"], from_number)
+    if not conv:
+        session["db"] = None
+        return None
+    first_link = (session.get("db") or {}).get("conversation_id") != conv["id"]
+    session["db"] = {"clinic_id": clinic["id"], "conversation_id": conv["id"],
+                     "handback_minutes": clinic.get("auto_handback_minutes") or 30}
+    # After a server restart the bot forgets chats; rebuild them from the database
+    # so an existing patient isn't greeted again and the AI keeps the context.
+    if first_link and not session["history"]:
+        history = db.recent_history(conv["id"])
+        if history:
+            session["history"] = history[-12:]
+            session["welcomed"] = True
+            session["notified"] = True
+    return conv
+
+
+def staff_gate(from_number, session, conv, inbound_text):
+    """Return True if the bot may reply. Handles takeover and auto hand-back."""
+    if not conv:
+        return True
+    previous = session.get("last_db_status", "bot")
+    status = conv.get("status", "bot")
+
+    if status == "human":
+        now = datetime.now(timezone.utc)
+        staff_replied_at = db.last_staff_message_at(conv["id"])
+        # When did staff last act? Their last reply, else when they took over,
+        # else the first time the bot noticed the takeover.
+        if previous != "human" or not session.get("human_since"):
+            session["human_since"] = now.timestamp()
+        last_staff = (staff_replied_at or db.parse_ts(conv.get("taken_over_at"))
+                      or datetime.fromtimestamp(session["human_since"], tz=timezone.utc))
+        minutes = (session.get("db") or {}).get("handback_minutes", 30)
+        quiet_for = (now - last_staff).total_seconds() / 60
+        if quiet_for >= minutes:
+            # Staff went quiet: give the chat back to the AI so the patient isn't left waiting
+            db.update_conversation(conv["id"], status="bot", needs_attention=False)
+            db.log_message(session["db"]["clinic_id"], conv["id"], "outbound", "system",
+                           f"Returned to the AI automatically after {minutes} minutes without a staff reply.")
+            status = "bot"
+            session["handback_waited"] = True
+        else:
+            session["last_db_status"] = "human"
+            session["last_user_message_time"] = datetime.now(timezone.utc).timestamp()
+            cancel_followups(from_number)
+            fields = {"needs_attention": True}
+            if inbound_text and looks_urgent(inbound_text):
+                fields["is_urgent"] = True
+                if not session.get("urgent_alerted"):
+                    session["urgent_alerted"] = True
+                    send_urgent_email(from_number, session, inbound_text)
+            db.update_conversation(conv["id"], **fields)
+            print(f"{from_number}: staff have this chat — bot stays silent")
+            return False
+
+    if previous == "human" and status == "bot":
+        # Handed back: reload the thread so the AI knows what staff said (or that nobody replied)
+        history = db.recent_history(conv["id"])
+        if history:
+            session["history"] = history[-12:]
+        if session.pop("handback_waited", False):
+            session["history"].append({"role": "system", "content": (
+                "Note for your next reply only: the clinic team took over this chat but did not reply in time, "
+                "so the patient has been waiting. Briefly apologise for the wait (one short phrase), then answer "
+                "the patient's unanswered messages above. Do not promise that a staff member will reply.")})
+    session["last_db_status"] = "bot"
+    session.pop("human_since", None)
+    return True
+
+
+def process_message(message, pnid=None):
+    from_number = message["from"]
+    msg_type = message.get("type")
+    wa_id = message.get("id")
+    print(f"Message from: {from_number}, type: {msg_type}")
+    with user_lock(from_number):
+        try:
+            session = conversation_store.setdefault(from_number, new_session())
+            conv = link_conversation(from_number, session, pnid)
+            ctx = session.get("db") or {}
+
+            def log_in(body, kind="text", media_path=None):
+                if ctx.get("conversation_id"):
+                    db.log_message(ctx["clinic_id"], ctx["conversation_id"], "inbound", "patient", body,
+                                   msg_type=kind, wa_message_id=wa_id, media_path=media_path)
+
+            # ---- what did the patient send?
+            text, button_id, kind, unclear_voice = "", None, msg_type, False
+            if msg_type == "interactive":
+                interactive = message.get("interactive", {})
+                if interactive.get("type") != "button_reply":
+                    return
+                button_id = interactive["button_reply"]["id"]
+                log_in(interactive["button_reply"].get("title", button_id), "button")
+            elif msg_type == "text":
+                text = message["text"]["body"].strip()
+                log_in(text, "text")
+            elif msg_type == "audio":
+                mark_read_with_typing(wa_id, session.get("pnid"))
+                audio, mime = download_whatsapp_media(message["audio"]["id"])
+                text = transcribe_audio(audio, mime) if audio else ""
+                path = db.upload_voice_note(ctx.get("clinic_id"), wa_id, audio, mime) if audio else None
+                unclear_voice = voice_is_unclear(text)
+                log_in("" if unclear_voice else text, "voice", path)
+                if not unclear_voice:
+                    print(f"Voice note from {from_number} transcribed: {text[:200]}")
+            else:
+                kind = "image" if msg_type == "image" else "other"
+                log_in(f"[{msg_type}]", kind)
+
+            # ---- staff in control? then the bot stays silent
+            if not staff_gate(from_number, session, conv, text):
+                return
+
+            # ---- bot replies
+            if button_id:
+                handle_message(from_number, "", button_id=button_id)
+            elif msg_type == "text":
+                handle_message(from_number, text)
+            elif msg_type == "audio":
+                if unclear_voice:
+                    send_text_message(from_number, t(session, VOICE_UNCLEAR_EN, VOICE_UNCLEAR_AR))
+                else:
+                    handle_message(from_number, text, is_voice=True)
+            else:
+                if session.get("booking_stage") in ("awaiting_name", "awaiting_phone"):
+                    session["last_user_message_time"] = datetime.now(timezone.utc).timestamp()
+                    reprompt_booking_step(from_number, session)
+                    return
+                send_text_message(from_number, t(
+                    session,
+                    "I can reply to text and voice notes — could you type your question or send it as a voice note? 😊",
+                    "أقدر أرد على الرسائل المكتوبة والصوتية — ممكن تكتبين سؤالك أو ترسلينه برسالة صوتية؟ 😊",
+                ))
+        except Exception as e:
+            print(f"Error processing message: {e}")
+            import traceback
+            traceback.print_exc()
+
+
 @app.route("/webhook", methods=["POST"])
 def receive_message():
     data = request.get_json(silent=True) or {}
@@ -928,44 +1376,24 @@ def receive_message():
         value = data["entry"][0]["changes"][0]["value"]
         if "messages" not in value:
             return jsonify({"status": "ok"}), 200
-
         message = value["messages"][0]
-        from_number = message["from"]
-        msg_type = message["type"]
-        print(f"Message from: {from_number}, type: {msg_type}")
-
-        if msg_type == "interactive":
-            interactive = message.get("interactive", {})
-            if interactive.get("type") == "button_reply":
-                handle_message(from_number, "", button_id=interactive["button_reply"]["id"])
-                return jsonify({"status": "ok"}), 200
-
-        if msg_type == "text":
-            handle_message(from_number, message["text"]["body"].strip())
+        pnid = (value.get("metadata") or {}).get("phone_number_id")
+        if already_processed(message.get("id")):
+            print(f"Duplicate webhook skipped: {message.get('id')}")
             return jsonify({"status": "ok"}), 200
-
-        # Voice notes, images, stickers etc. (voice-note support comes later)
-        session = conversation_store.get(from_number, {})
-        if session.get("booking_stage") in ("awaiting_name", "awaiting_phone"):
-            session["last_user_message_time"] = datetime.now(timezone.utc).timestamp()
-            reprompt_booking_step(from_number, session)
-            return jsonify({"status": "ok"}), 200
-        if session.get("arabic_mode"):
-            send_text_message(from_number, "حالياً أقدر أرد على الرسائل المكتوبة فقط — ممكن تكتبين سؤالك؟ 😊")
-        else:
-            send_text_message(from_number, "For now I can only reply to text messages — could you type your question? 😊")
-
+        th = threading.Thread(target=process_message, args=(message, pnid))
+        th.daemon = True
+        th.start()
     except Exception as e:
         print(f"Error: {e}")
         import traceback
         traceback.print_exc()
-
     return jsonify({"status": "ok"}), 200
 
 
 @app.route("/", methods=["GET"])
 def home():
-    return "RapidNexTech WhatsApp Bot (Dubai clinic demo, EN/AR) is running 🚀", 200
+    return "RapidNexTech WhatsApp Bot (Dubai clinic demo, EN/AR, text + voice notes) is running 🚀", 200
 
 
 if __name__ == "__main__":
