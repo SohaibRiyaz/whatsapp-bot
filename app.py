@@ -130,6 +130,8 @@ The booking is always confirmed by "our team".
 
 {LANGUAGE_RULES}
 
+PHOTOS: If a message says the patient attached a photo, you cannot see it. Never describe it or pretend you saw it, and never assess a skin concern from it. Answer what they wrote, and say our doctor can assess it properly at a consultation.
+
 VOICE NOTES: Messages that start with "[Voice note]" were sent as a voice note and transcribed automatically. Reply normally in text, in the language they spoke. Never mention the transcription or comment on their voice. If the transcript is unclear or doesn't make sense, kindly ask them to repeat or type it — never guess what they meant.
 
 IDENTITY: If asked whether you are AI or a bot, say warmly: "I'm an AI assistant for {CLINIC_NAME} — all consultations and treatments are with our licensed doctors." (Arabic: "أنا مساعدة ذكية تابعة لـ{CLINIC_NAME_AR} — وكل الاستشارات والعلاجات تكون مع أطبائنا المرخّصين.")
@@ -723,14 +725,59 @@ def message_has_booking_ask(text):
     return en or ar
 
 
+PHONE_RE = re.compile(r"\+?\d[\d\s\-().]{6,}\d")
+
+
 def extract_phone(text):
-    """Return a phone number if the text looks like one (UAE/GCC/international), else None."""
+    """Find a phone number (8-15 digits) anywhere in the text, e.g. 'my number is 050 123 4567'."""
     if not text:
         return None
-    only_digits = re.sub(r"\D", "", normalize_digits(text))
-    if 8 <= len(only_digits) <= 15:
-        return normalize_digits(text).strip()
+    for m in PHONE_RE.finditer(normalize_digits(text)):
+        if 8 <= len(re.sub(r"\D", "", m.group())) <= 15:
+            return m.group().strip()
     return None
+
+
+def extract_booking_details(text):
+    """AI fallback for free-form answers like 'my name is Suhaib and my number is 0501234567'.
+    Returns (name, phone); each may be None. Only what the patient explicitly said."""
+    instruction = (
+        "Extract the patient's OWN name and phone number from this WhatsApp message sent to a clinic. "
+        "Only use what is explicitly stated; never guess. The name must be a person's name, not a word like "
+        "'interested' or 'fine'. Reply with JSON only: {\"name\": string or null, \"phone\": string or null}"
+    )
+    try:
+        r = requests.post(
+            "https://api.groq.com/openai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}", "Content-Type": "application/json"},
+            json={"model": "openai/gpt-oss-120b", "temperature": 0, "max_completion_tokens": 300,
+                  "reasoning_effort": "low", "include_reasoning": False,
+                  "messages": [{"role": "system", "content": instruction}, {"role": "user", "content": text}]},
+            timeout=20,
+        )
+        r.raise_for_status()
+        content = r.json()["choices"][0]["message"]["content"] or ""
+        m = re.search(r"\{.*\}", content, re.S)
+        data = json.loads(m.group()) if m else {}
+    except Exception as e:
+        print(f"Booking detail extraction failed: {e}")
+        return None, None
+    name = (data.get("name") or "").strip()
+    name = name if name and looks_like_name(name) else None
+    phone = extract_phone(str(data.get("phone") or ""))
+    return name, phone
+
+
+# Words that follow "I'm ..." / "this is ..." but are not names ("I'm interested", "this is great")
+NOT_NAME_AFTER_IAM = {
+    "interested", "fine", "good", "great", "ok", "okay", "ready", "here", "there", "looking", "not", "sure",
+    "new", "available", "free", "busy", "from", "a", "an", "the", "just", "also", "very", "so", "still",
+    "thinking", "asking", "wondering", "pregnant", "married", "single", "back", "done", "coming", "going",
+    "in", "on", "at", "glad", "happy", "sorry", "confused", "nervous", "scared", "worried", "curious",
+    "excited", "planning", "considering", "calling", "messaging", "writing", "texting", "trying", "waiting",
+    "well", "alright", "amazing", "perfect", "nice", "cool", "it", "that", "me", "my", "your", "for", "to",
+    "yes", "no", "hi", "hello", "thanks", "patient", "customer", "client", "first", "time", "free",
+}
 
 
 def extract_inline_name(text):
@@ -752,7 +799,8 @@ def extract_inline_name(text):
             span = m.span(1)
             name = s[span[0]:span[1]].strip(" ,.")
             words = name.split()
-            if 1 <= len(words) <= 3 and all(w.replace(".", "").isalpha() for w in words):
+            if (1 <= len(words) <= 3 and all(w.replace(".", "").isalpha() for w in words)
+                    and not any(w.lower().strip(".") in NOT_NAME_AFTER_IAM for w in words)):
                 return name.title()
     m = re.search(r"(?:اسمي|إسمي|انا|أنا)\s+([؀-ۿ\s]{2,40})", s)
     if m:
@@ -876,22 +924,25 @@ def looks_like_name(text):
     words = [w.strip(".,!،") for w in s.split()]
     if not 1 <= len(words) <= 4:
         return False
-    if any(w.lower() in NOT_A_NAME_WORDS for w in words):
+    if any(w.lower() in NOT_A_NAME_WORDS or w.lower() in NOT_NAME_AFTER_IAM
+           or w.lower() in {"i", "i'm", "im", "am", "is", "we", "we're", "he", "she", "you"} for w in words):
         return False
     return all(w.replace(".", "").replace("-", "").replace("'", "").isalpha() for w in words if w)
 
 
-def reprompt_booking_step(from_number, session):
-    """Re-ask for whatever the booking flow is waiting on (used after voice notes, images, or unclear answers)."""
+def reprompt_booking_step(from_number, session, media=False):
+    """Re-ask for whatever the booking flow is waiting on (after an unclear answer, or a photo/sticker)."""
     stage = session.get("booking_stage")
     if stage == "awaiting_name":
         msg = t(session,
-                "No problem! I just need your name to request the slot — could you type it here? (Or reply \"later\" to stop.)",
-                "ولا يهمك! بس نحتاج اسمك عشان نطلب الموعد — ممكن تكتبينه هنا؟ (أو اكتبي \"بعدين\" للإلغاء)")
+                "I just need your name to request the slot — could you type it or send it as a voice note? (Or reply \"later\" to stop.)",
+                "بس نحتاج اسمك عشان نطلب الموعد — ممكن تكتبينه أو ترسلينه برسالة صوتية؟ (أو اكتبي \"بعدين\" للإلغاء)")
     else:
         msg = t(session,
                 "I just need a contact number so our team can send the timings — could you type it here? (Or reply \"later\" to stop.)",
                 "بس نحتاج رقم التواصل عشان الفريق يرسل لك الأوقات — ممكن تكتبينه هنا؟ (أو اكتبي \"بعدين\" للإلغاء)")
+    if media:
+        msg = t(session, "Thanks! I can't open photos or files here. ", "شكراً! ما أقدر أفتح الصور أو الملفات هنا. ") + msg
     send_text_message(from_number, msg)
     schedule_followup_after_bot_message(from_number)
 
@@ -920,6 +971,60 @@ def start_booking(from_number, session, prefilled_name=None):
     schedule_followup_after_bot_message(from_number)
 
 
+def ai_booking_reply(from_number, session, user_text, need):
+    """Patient asked something mid-booking: answer it AND ask for the missing detail, in ONE message."""
+    want_en = "their name" if need == "name" else "their contact number"
+    note = {"role": "system", "content": (
+        f"You are in the middle of a booking request and still need {want_en}. Answer the patient's message "
+        f"briefly, then ask for {want_en} in the same reply. Do not ask for email or any other detail, "
+        "and never confirm a date or time — the front desk does that.")}
+    ai_response = strip_repeat_greeting(get_groq_response(
+        user_text, session["history"] + [note], session.get("arabic_mode"), session.get("last_was_voice")))
+    remember(session, user_text, ai_response)
+    send_text_message(from_number, ai_response)
+    schedule_followup_after_bot_message(from_number)
+
+
+def ask_for_phone(from_number, session):
+    first = session["booking_name"].split()[0]
+    send_text_message(from_number, t(
+        session,
+        f"Thanks {first}! Please share your contact number and our team will send you the available timings.",
+        f"شكراً {first}! ممكن رقم التواصل؟ والفريق راح يرسل لك الأوقات المتاحة.",
+    ))
+    schedule_followup_after_bot_message(from_number)
+
+
+def complete_booking(from_number, session):
+    session["booking_stage"] = "done"
+    first = (session.get("booking_name") or "").split()[0] if session.get("booking_name") else ""
+    send_text_message(from_number, t(
+        session,
+        f"Perfect{(', ' + first) if first else ''}! Your request is noted. ✅\n\n"
+        "Our front desk will message you the available timings to confirm your appointment, "
+        "and your consultation will be with our doctor, who'll prepare a personalised plan for you.\n\nSee you soon! 🌸",
+        f"تمام{(' ' + first) if first else ''}! تم تسجيل طلبك ✅\n\n"
+        "فريق الاستقبال راح يرسل لك الأوقات المتاحة لتأكيد الموعد، والاستشارة تكون مع الدكتورة "
+        "اللي راح تجهز لك خطة تناسبك.\n\nنشوفك قريب! 🌸",
+    ))
+    send_booking_lead_email(from_number, session)
+    ctx = session.get("db") or {}
+    db_update(session, booking_stage="done", patient_name=session.get("booking_name"))
+    db.create_booking_request(
+        ctx.get("clinic_id"), ctx.get("conversation_id"), from_number,
+        patient_name=session.get("booking_name"), patient_phone=session.get("booking_phone"),
+        notes="Booking request from WhatsApp. Conversation:\n" + format_transcript(session, limit=8),
+    )
+    if not session.get("reveal_sent"):
+        session["reveal_sent"] = True
+        send_text_message(from_number, DEMO_REVEAL_MESSAGE)
+        schedule_followup_after_bot_message(from_number)
+
+
+def is_question_or_long(text):
+    return "?" in text or "؟" in text or len(text.split()) > 4
+
+
 def handle_booking_step(from_number, session, user_text):
     stage = session.get("booking_stage")
 
@@ -935,67 +1040,50 @@ def handle_booking_step(from_number, session, user_text):
         return True
 
     if stage == "awaiting_name":
-        extracted = extract_inline_name(user_text)
-        if extracted:
-            name = extracted
-        elif looks_like_name(user_text):
+        name = extract_inline_name(user_text)
+        if not name and looks_like_name(user_text):
             name = user_text.strip().strip(".,!،")
-        else:
-            # Not a name ("no question", "how much?", etc.). If it's a real question, let the AI answer
-            # it and then gently come back to the name; otherwise just re-ask.
-            if "?" in user_text or "؟" in user_text or len(user_text.split()) > 4:
-                ai_response = strip_repeat_greeting(
-                    get_groq_response(user_text, session["history"], session.get("arabic_mode"), session.get("last_was_voice")))
-                remember(session, user_text, ai_response)
-                send_text_message(from_number, ai_response)
-            reprompt_booking_step(from_number, session)
+        phone = extract_phone(user_text)
+        if not name and len(user_text.split()) > 1:
+            # Free-form sentence ("my name is Suhaib and my number is ...") -> let the AI pull out the details
+            ai_name, ai_phone = extract_booking_details(user_text)
+            name, phone = ai_name, phone or ai_phone
+        if phone:
+            session["booking_phone"] = phone
+        if name:
+            session["booking_name"] = name.title() if not ARABIC_RE.search(name) else name
+            db_update(session, patient_name=session["booking_name"])
+            if session.get("booking_phone"):
+                complete_booking(from_number, session)       # name + number in one message
+            else:
+                session["booking_stage"] = "awaiting_phone"
+                db_update(session, booking_stage="awaiting_phone")
+                ask_for_phone(from_number, session)
             return True
-        session["booking_name"] = name.title() if not ARABIC_RE.search(name) else name
-        session["booking_stage"] = "awaiting_phone"
-        db_update(session, patient_name=session["booking_name"], booking_stage="awaiting_phone")
-        first = session["booking_name"].split()[0]
-        send_text_message(from_number, t(
-            session,
-            f"Thanks {first}! Please share your contact number and our team will send you the available timings.",
-            f"شكراً {first}! ممكن رقم التواصل؟ والفريق راح يرسل لك الأوقات المتاحة.",
-        ))
-        schedule_followup_after_bot_message(from_number)
+        if phone:
+            send_text_message(from_number, t(
+                session, "Got your number, thank you! And may I have your name?",
+                "وصلني رقمك، شكراً! وممكن اسمك الكريم؟"))
+            schedule_followup_after_bot_message(from_number)
+            return True
+        if is_question_or_long(user_text):
+            ai_booking_reply(from_number, session, user_text, "name")
+        else:
+            reprompt_booking_step(from_number, session)
         return True
 
     if stage == "awaiting_phone":
         phone = extract_phone(user_text)
-        if not phone:
-            if "?" in user_text or "؟" in user_text or len(user_text.split()) > 4:
-                ai_response = strip_repeat_greeting(
-                    get_groq_response(user_text, session["history"], session.get("arabic_mode"), session.get("last_was_voice")))
-                remember(session, user_text, ai_response)
-                send_text_message(from_number, ai_response)
-            reprompt_booking_step(from_number, session)
+        if not phone and len(user_text.split()) > 1:
+            _, phone = extract_booking_details(user_text)
+        if phone:
+            session["booking_phone"] = phone
+            complete_booking(from_number, session)
             return True
-        session["booking_phone"] = phone
-        session["booking_stage"] = "done"
-        first = (session.get("booking_name") or "").split()[0] if session.get("booking_name") else ""
-        send_text_message(from_number, t(
-            session,
-            f"Perfect{(', ' + first) if first else ''}! Your request is noted. ✅\n\n"
-            "Our front desk will message you the available timings to confirm your appointment, "
-            "and your consultation will be with our doctor, who'll prepare a personalised plan for you.\n\nSee you soon! 🌸",
-            f"تمام{(' ' + first) if first else ''}! تم تسجيل طلبك ✅\n\n"
-            "فريق الاستقبال راح يرسل لك الأوقات المتاحة لتأكيد الموعد، والاستشارة تكون مع الدكتورة "
-            "اللي راح تجهز لك خطة تناسبك.\n\nنشوفك قريب! 🌸",
-        ))
-        send_booking_lead_email(from_number, session)
-        ctx = session.get("db") or {}
-        db_update(session, booking_stage="done", patient_name=session.get("booking_name"))
-        db.create_booking_request(
-            ctx.get("clinic_id"), ctx.get("conversation_id"), from_number,
-            patient_name=session.get("booking_name"), patient_phone=session.get("booking_phone"),
-            notes="Booking request from WhatsApp. Conversation:\n" + format_transcript(session, limit=8),
-        )
-        if not session.get("reveal_sent"):
-            session["reveal_sent"] = True
-            send_text_message(from_number, DEMO_REVEAL_MESSAGE)
-            schedule_followup_after_bot_message(from_number)
+        if is_question_or_long(user_text):
+            ai_booking_reply(from_number, session, user_text, "phone")
+        else:
+            reprompt_booking_step(from_number, session)
         return True
 
     return False
@@ -1298,6 +1386,53 @@ def staff_gate(from_number, session, conv, inbound_text):
     return True
 
 
+PHOTO_NOTE = "(The patient also attached a photo, which you cannot see.)"
+
+
+def reply_to_media(from_number, session, msg_type, caption):
+    """Photos, videos, files, stickers, locations… at any point in the conversation."""
+    booking = session.get("booking_stage") in ("awaiting_name", "awaiting_phone")
+
+    # A caption is a real message: answer it (the booking flow reads it too, e.g. a name)
+    if caption and msg_type in ("image", "video", "document"):
+        if booking or msg_type != "image":
+            handle_message(from_number, caption)
+        else:
+            handle_message(from_number, f"{caption}\n{PHOTO_NOTE}")
+        return
+
+    first_contact = not session.get("welcomed")
+    if first_contact:
+        handle_message(from_number, "")          # sends the welcome first
+    if msg_type == "sticker":
+        return                                   # like an emoji: no reply needed
+
+    if booking:
+        session["last_user_message_time"] = datetime.now(timezone.utc).timestamp()
+        reprompt_booking_step(from_number, session, media=True)
+        return
+
+    session["last_user_message_time"] = datetime.now(timezone.utc).timestamp()
+    schedule_24h_followup(from_number, session["last_user_message_time"])
+    if msg_type == "image":
+        if session.get("photo_saved"):
+            db_update(session, needs_attention=True)   # let staff look at it in the dashboard
+            en = ("Thanks for the photo! I can't view photos myself, but I've passed it to our team, and our doctor "
+                  "can assess it properly at a consultation. What would you like help with? You can type it or send a voice note 😊")
+            ar = ("شكراً على الصورة! ما أقدر أشوف الصور بنفسي، بس وصلتها للفريق، والدكتورة تقدر تقيّمها في الاستشارة. "
+                  "وش حابة نساعدك فيه؟ تقدرين تكتبين أو ترسلين رسالة صوتية 😊")
+        else:
+            en = ("Thanks for the photo! I can't view photos, but our doctor can assess it properly at a consultation. "
+                  "What would you like help with? You can type it or send a voice note 😊")
+            ar = ("شكراً على الصورة! ما أقدر أشوف الصور، بس الدكتورة تقدر تقيّمها في الاستشارة. "
+                  "وش حابة نساعدك فيه؟ تقدرين تكتبين أو ترسلين رسالة صوتية 😊")
+    else:
+        en = "Thanks! I can't open videos, files or locations here — could you type your question or send it as a voice note? 😊"
+        ar = "شكراً! ما أقدر أفتح الفيديو أو الملفات أو المواقع هنا — ممكن تكتبين سؤالك أو ترسلينه برسالة صوتية؟ 😊"
+    send_text_message(from_number, t(session, en, ar))
+    schedule_followup_after_bot_message(from_number)
+
+
 def process_message(message, pnid=None):
     from_number = message["from"]
     msg_type = message.get("type")
@@ -1334,9 +1469,22 @@ def process_message(message, pnid=None):
                 log_in("" if unclear_voice else text, "voice", path)
                 if not unclear_voice:
                     print(f"Voice note from {from_number} transcribed: {text[:200]}")
+            elif msg_type == "reaction":
+                return  # a 👍 / ❤️ on one of our messages: nothing to answer
+            elif msg_type in ("image", "video", "document", "sticker"):
+                media = message.get(msg_type) or {}
+                caption = (media.get("caption") or "").strip()
+                path = None
+                if msg_type == "image" and media.get("id"):
+                    data, mime = download_whatsapp_media(media["id"])
+                    path = db.upload_media(ctx.get("clinic_id"), wa_id, data, mime) if data else None
+                label = {"image": "📷 Photo", "video": "🎥 Video", "document": "📄 File", "sticker": "Sticker"}[msg_type]
+                log_in(f"{label}: {caption}" if caption else f"[{label}]",
+                       "image" if msg_type == "image" else "other", path)
+                text = caption
+                session["photo_saved"] = bool(path)
             else:
-                kind = "image" if msg_type == "image" else "other"
-                log_in(f"[{msg_type}]", kind)
+                log_in(f"[{msg_type}]", "other")   # location, contacts, unsupported...
 
             # ---- staff in control? then the bot stays silent
             if not staff_gate(from_number, session, conv, text):
@@ -1353,15 +1501,7 @@ def process_message(message, pnid=None):
                 else:
                     handle_message(from_number, text, is_voice=True)
             else:
-                if session.get("booking_stage") in ("awaiting_name", "awaiting_phone"):
-                    session["last_user_message_time"] = datetime.now(timezone.utc).timestamp()
-                    reprompt_booking_step(from_number, session)
-                    return
-                send_text_message(from_number, t(
-                    session,
-                    "I can reply to text and voice notes — could you type your question or send it as a voice note? 😊",
-                    "أقدر أرد على الرسائل المكتوبة والصوتية — ممكن تكتبين سؤالك أو ترسلينه برسالة صوتية؟ 😊",
-                ))
+                reply_to_media(from_number, session, msg_type, text)
         except Exception as e:
             print(f"Error processing message: {e}")
             import traceback
